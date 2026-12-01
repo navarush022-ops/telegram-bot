@@ -5,7 +5,7 @@ for OpenRouter, Groq, DeepSeek or any other OpenAI-compatible API) and it chats
 with the model instead. Add your own handlers in main().
 """
 import logging
-import os
+import os animeuz
 import time
 from collections import defaultdict, deque
 
