@@ -1,152 +1,203 @@
-"""Telegram bot starter for Railway: python-telegram-bot, long polling.
 
-Without AI settings it echoes messages. Set OPENAI_API_KEY (and OPENAI_BASE_URL
-for OpenRouter, Groq, DeepSeek or any other OpenAI-compatible API) and it chats
-with the model instead. Add your own handlers in main().
-"""
-import logging
-import os animeuz
-import time
-from collections import defaultdict, deque
+import os
+import sqlite3
+from datetime import datetime, timedelta
 
-import httpx
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import Conflict, InvalidToken, NetworkError
-from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
-                          MessageHandler, filters)
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ContextTypes, filters
+)
 
-logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=os.getenv("LOG_LEVEL", "INFO"))
-logging.getLogger("httpx").setLevel(logging.WARNING)  # it logs every poll, token included
-log = logging.getLogger("bot")
+TOKEN = os.getenv("8870932846:AAFBu0O-vvDapRRbjhPvMX7h1Ac0Y4H5MfU")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+CHANNEL = os.getenv("CHANNEL_USERNAME", "").replace("@", "")
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-AI_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-AI_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-AI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-SYSTEM_PROMPT = os.getenv("SYSTEM_PROMPT", "You are a helpful assistant in a Telegram chat. Keep answers short.")
-
-def parse_ids(raw: str) -> tuple[set[int], list[str]]:
-    """Numeric IDs, plus whatever else was typed (an @username, a typo)."""
-    ids, bad = set(), []
-    for part in raw.replace(",", " ").replace(";", " ").split():
-        try:
-            ids.add(int(part))
-        except ValueError:
-            bad.append(part)
-    return ids, bad
+db = sqlite3.connect("anime.db", check_same_thread=False)
+db.execute("""CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, expires TEXT)""")
+db.execute("""CREATE TABLE IF NOT EXISTS anime (
+    code TEXT PRIMARY KEY, name TEXT, video TEXT)""")
+db.commit()
 
 
-ALLOWED, BAD_IDS = parse_ids(os.getenv("ALLOWED_USER_IDS", ""))
-# An allowlist that held only bad entries locks the bot instead of opening it to everyone.
-LOCKED = bool(BAD_IDS) and not ALLOWED
-
-# Last 20 messages per chat, in memory: lost on redeploy, which suits a starter.
-history: dict[int, deque] = defaultdict(lambda: deque(maxlen=20))
+def is_admin(user_id):
+    return user_id == ADMIN_ID and ADMIN_ID != 0
 
 
-def allowed(update: Update) -> bool:
-    if LOCKED:
-        return False
-    return not ALLOWED or (update.effective_user and update.effective_user.id in ALLOWED)
+def main_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔎 Anime qidirish", callback_data="search")],
+        [InlineKeyboardButton("👤 Obunam", callback_data="status")]
+    ])
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    mode = f"I answer with {AI_MODEL}." if AI_KEY else "I echo what you send. Add OPENAI_API_KEY to make me an AI chat bot."
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("My Telegram ID", callback_data="whoami"),
-                                      InlineKeyboardButton("Reset chat", callback_data="reset")]])
-    await update.message.reply_text(f"Hi {update.effective_user.first_name}! {mode}", reply_markup=keyboard)
+def admin_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Anime qo‘shish", callback_data="add")],
+        [InlineKeyboardButton("📚 Anime ro‘yxati", callback_data="list")],
+        [InlineKeyboardButton("🗑 Anime o‘chirish", callback_data="delete")],
+        [InlineKeyboardButton("📊 Statistika", callback_data="stats")]
+    ])
 
 
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("/start - welcome\n/id - your Telegram user ID\n/reset - forget this chat\n/help - this list")
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    row = db.execute("SELECT expires FROM users WHERE id=?", (uid,)).fetchone()
+
+    if not row:
+        expiry = datetime.now() + timedelta(days=30)
+        db.execute("INSERT INTO users VALUES (?,?)",
+                   (uid, expiry.isoformat()))
+        db.commit()
+
+    if is_admin(uid):
+        await update.message.reply_text(
+            "🎌 KUROZEN.UZ ADMIN PANEL",
+            reply_markup=admin_menu()
+        )
+    else:
+        await update.message.reply_text(
+            "🎌 KUROZEN.UZ anime botiga xush kelibsiz!\n"
+            "Anime kodini yuboring.",
+            reply_markup=main_menu()
+        )
 
 
-async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(f"Your Telegram user ID: {update.effective_user.id}")
+async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+    action = q.data
 
-
-async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    history.pop(update.effective_chat.id, None)
-    await update.effective_message.reply_text("Chat history cleared.")
-
-
-async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.callback_query.answer()
-    await (my_id if update.callback_query.data == "whoami" else reset)(update, context)
-
-
-async def ask_ai(chat_id: int, text: str) -> str:
-    history[chat_id].append({"role": "user", "content": text})
-    async with httpx.AsyncClient(timeout=60) as client:
-        r = await client.post(f"{AI_URL}/chat/completions", headers={"Authorization": f"Bearer {AI_KEY}"},
-                              json={"model": AI_MODEL, "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *history[chat_id]]})
-    r.raise_for_status()
-    answer = r.json()["choices"][0]["message"]["content"]
-    history[chat_id].append({"role": "assistant", "content": answer})
-    return answer
-
-
-async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not allowed(update):
-        await update.message.reply_text(f"Not allowed. Ask the owner to add your ID ({update.effective_user.id}) to ALLOWED_USER_IDS.")
+    if action == "status":
+        row = db.execute("SELECT expires FROM users WHERE id=?",
+                         (uid,)).fetchone()
+        if row:
+            await q.message.reply_text("Obuna muddati: " + row[0][:10])
+        else:
+            await q.message.reply_text("Obuna topilmadi.")
         return
-    if not AI_KEY:
-        await update.message.reply_text(update.message.text)
+
+    if action == "search":
+        await q.message.reply_text("Anime kodini yuboring:")
         return
-    await context.bot.send_chat_action(update.effective_chat.id, "typing")
-    try:
-        answer = await ask_ai(update.effective_chat.id, update.message.text)
-    except Exception as e:  # show the provider's error instead of going silent
-        log.warning("AI request failed: %s", e)
-        answer = f"AI request failed: {e}"
-    for i in range(0, len(answer), 4096):  # Telegram's message length limit
-        await update.message.reply_text(answer[i:i + 4096])
 
-
-async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if isinstance(context.error, Conflict):  # retried by the library; one line instead of a traceback
-        log.error("Another copy of this bot is polling the same token. Stop it, or give this one its own token.")
+    if not is_admin(uid):
         return
-    log.error("Update failed", exc_info=context.error)
+
+    if action == "add":
+        context.user_data["step"] = "code"
+        await q.message.reply_text("Yangi anime kodini yuboring:")
+    elif action == "delete":
+        context.user_data["step"] = "delete"
+        await q.message.reply_text("O‘chiriladigan anime kodini yuboring:")
+    elif action == "list":
+        rows = db.execute("SELECT code,name FROM anime").fetchall()
+        msg = "\n".join(f"{c} — {n}" for c, n in rows)
+        await q.message.reply_text(msg or "Anime hali qo‘shilmagan.")
+    elif action == "stats":
+        users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        animes = db.execute("SELECT COUNT(*) FROM anime").fetchone()[0]
+        await q.message.reply_text(
+            f"📊 Statistika\nFoydalanuvchilar: {users}\nAnimelar: {animes}"
+        )
 
 
-def idle(reason: str) -> None:
-    # A bot that exits on a bad token crash-loops and shows as a failed deploy.
-    # Stay up with a clear log line; the fix is a variable change and a redeploy.
-    log.error("%s Set TELEGRAM_BOT_TOKEN (from @BotFather) in the Variables tab; Railway redeploys.", reason)
-    while True:
-        time.sleep(3600)
+async def messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    step = context.user_data.get("step")
 
-
-def main() -> None:
-    if BAD_IDS:
-        log.error("ALLOWED_USER_IDS takes numeric IDs; ignoring %s. Send /id to the bot for yours.%s",
-                  ", ".join(BAD_IDS), " Nobody can chat until it holds one." if LOCKED else "")
-    if not TOKEN:
-        idle("TELEGRAM_BOT_TOKEN is empty.")
-    app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("id", my_id))
-    app.add_handler(CommandHandler("reset", reset))
-    app.add_handler(CallbackQueryHandler(button))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
-    app.add_error_handler(on_error)
-    log.info("Starting (%s, %s)", f"AI: {AI_MODEL}" if AI_KEY else "echo mode",
-             "locked" if LOCKED else f"{len(ALLOWED)} allowed users" if ALLOWED else "open to everyone")
-    delay = 5
-    while True:
-        try:
-            # drop_pending_updates: skip messages queued while the bot was down
-            app.run_polling(drop_pending_updates=True, close_loop=False)
+    if is_admin(uid) and step:
+        if step == "code":
+            context.user_data["anime_code"] = update.message.text.strip()
+            context.user_data["step"] = "name"
+            await update.message.reply_text("Anime nomini yuboring:")
             return
-        except InvalidToken:
-            idle("Telegram rejected TELEGRAM_BOT_TOKEN.")
-        except NetworkError as e:  # Telegram unreachable at startup: wait it out instead of crash-looping
-            log.warning("Can't reach Telegram (%s); retrying in %d s.", e, delay)
-            time.sleep(delay)
-            delay = min(delay * 2, 300)
+
+        if step == "name":
+            context.user_data["anime_name"] = update.message.text.strip()
+            context.user_data["step"] = "video"
+            await update.message.reply_text(
+                "Endi anime videosini botga yuboring:"
+            )
+            return
+
+        if step == "video":
+            if not update.message.video:
+                await update.message.reply_text("Iltimos, video yuboring.")
+                return
+            code = context.user_data["anime_code"]
+            name = context.user_data["anime_name"]
+            file_id = update.message.video.file_id
+            db.execute("INSERT OR REPLACE INTO anime VALUES (?,?,?)",
+                       (code, name, file_id))
+            db.commit()
+            context.user_data.clear(8870932846:AAFBu0O-vvDapRRbjhPvMX7h1Ac0Y4H5MfU)
+            await update.message.reply_text(
+                f"✅ Anime saqlandi!\n{name}\nKod: {code}",
+                reply_markup=admin_menu()
+            )
+            return
+
+        if step == "delete":
+            code = update.message.text.strip()
+            db.execute("DELETE FROM anime WHERE code=?", (code,))
+            db.commit()
+            context.user_data.clear()
+            await update.message.reply_text(
+                "Anime o‘chirildi.", reply_markup=admin_menu()
+            )
+            return
+
+    code = update.message.text.strip()
+    row = db.execute("SELECT name,video FROM anime WHERE code=?",
+                     (code,)).fetchone()
+
+    if row:
+        await update.message.reply_text("🎌 " + row[0])
+        await context.bot.send_video(
+            chat_id=uid, video=row[1], caption=row[0]
+        )
+    else:
+        await update.message.reply_text(
+            "Bu kod bo‘yicha anime topilmadi. Kodni tekshiring."
+        )
+
+
+async def grant(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    if len(context.args) != 2:
+        await update.message.reply_text("/grant USER_ID KUN")
+        return
+    try:
+        uid = int(context.args[0])
+        days = int(context.args[1])
+        expiry = datetime.now() + timedelta(days=days)
+        db.execute("INSERT OR REPLACE INTO users VALUES (?,?)",
+                   (uid, expiry.isoformat()))
+        db.commit()
+        await update.message.reply_text("✅ Obuna muddati berildi.")
+    except ValueError:
+        await update.message.reply_text("Raqamlarni to‘g‘ri kiriting.")
+
+
+def main():
+    if not TOKEN:
+        raise RuntimeError("8870932846:AAFBu0O-vvDapRRbjhPvMX7h1Ac0Y4H5MfU")
+
+    app = Application.builder().token(8870932846:AAFBu0O-vvDapRRbjhPvMX7h1Ac0Y4H5MfU).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("grant", grant))
+    app.add_handler(CallbackQueryHandler(buttons))
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND, messages
+    ))
+    app.add_handler(MessageHandler(filters.VIDEO, messages))
+    app.run_polling()
 
 
 if __name__ == "__main__":
     main()
+ 
