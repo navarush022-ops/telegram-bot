@@ -10,7 +10,7 @@ from telegram.ext import (
 )
 
 TOKEN = os.getenv("8870932846:AAFBu0O-vvDapRRbjhPvMX7h1Ac0Y4H5MfU")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ADMIN_ID = int(os.getenv("ADMIN_ID",8437936455 "0"))
 CHANNEL = os.getenv("CHANNEL_USERNAME", "").replace("@", "")
 
 db = sqlite3.connect("anime.db", check_same_thread=False)
